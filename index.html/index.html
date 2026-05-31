@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Family Video Call (No-Block System)</title>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+    <style>
+        body { font-family: sans-serif; background: #eef2f5; padding: 20px; text-align: center; }
+        .box { background: white; padding: 20px; max-width: 400px; margin: 0 auto 20px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
+        input, button { padding: 12px; margin: 6px; font-size: 16px; border-radius: 8px; border: 1px solid #ddd; width: 85%; }
+        button { background: #007bff; color: white; cursor: pointer; border: none; font-weight: bold; }
+        button:hover { background: #0056b3; }
+        .video-container { display: flex; justify-content: center; gap: 15px; margin-top: 20px; flex-wrap: wrap; }
+        .video-box { background: black; border-radius: 10px; overflow: hidden; width: 45%; min-width: 280px; position: relative; aspect-ratio: 4/3; }
+        video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+        .name-tag { position: absolute; bottom: 10px; left: 10px; background: rgba(0,0,0,0.6); color: white; padding: 4px 10px; border-radius: 5px; font-size: 14px; }
+    </style>
+</head>
+<body>
+
+    <h2>👨‍👩‍👧‍👦 မိသားစု အလွယ်ကူဆုံး ဗီဒီယိုကောလ်</h2>
+
+    <div class="box">
+        <input type="text" id="username" placeholder="သင့်နာမည် (ဥပမာ - အဖေ)">
+        <input type="text" id="roomName" placeholder="အခန်းနံပါတ် (ဥပမာ - 789)">
+        <button onclick="startCall()">📞 အခန်းထဲသို့ တန်းဝင်မည်</button>
+        <p id="status" style="color: #666; font-weight: bold;"></p>
+    </div>
+
+    <div class="video-container">
+        <div class="video-box">
+            <video id="localVideo" autoplay playsinline muted></video>
+            <div class="name-tag" id="localLabel">ကျွန်ုပ်</div>
+        </div>
+        <div class="video-box">
+            <video id="remoteVideo" autoplay playsinline></video>
+            <div class="name-tag" id="remoteLabel">တစ်ဖက်လူ</div>
+        </div>
+    </div>
+
+<script>
+    // စမ်းသပ်ဖို့အတွက် အခမဲ့ Public Cloud database တစ်ခု ချိတ်ပေးထားပါတယ်
+    const firebaseConfig = { databaseURL: "https://family-call-p2p-default-rtdb.firebaseio.com/" };
+    firebase.initializeApp(firebaseConfig);
+    const db = firebase.database();
+
+    let localStream;
+    let pc;
+    let roomId;
+    let myName;
+
+    window.onload = function() {
+        const savedName = localStorage.getItem("fb_username");
+        if (savedName) document.getElementById("username").value = savedName;
+
+        navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+            .then(stream => {
+                localStream = stream;
+                document.getElementById('localVideo').srcObject = stream;
+            }).catch(() => alert("ကင်မရာ/မိုက် ခွင့်ပြုချက် (Allow) ပေးပါ။"));
+    };
+
+    async function startCall() {
+        myName = document.getElementById("username").value.trim();
+        roomId = document.getElementById("roomName").value.trim();
+
+        if (!myName || !roomId) return alert("နာမည်နှင့် အခန်းနံပါတ် ထည့်ပါ။");
+
+        localStorage.setItem("fb_username", myName);
+        document.getElementById("localLabel").innerText = myName + " (ကျွန်ုပ်)";
+        document.getElementById("status").innerText = "အခန်းထဲ ဝင်နေပါသည်...";
+
+        const roomRef = db.ref('rooms/' + roomId);
+        const snapshot = await roomRef.once('value');
+        const roomData = snapshot.val();
+
+        // အခန်းထဲမှာ လူမရှိသေးရင် ကိုယ်က အရင်ဝင်မယ် (Offerer)
+        if (!roomData || !roomData.offerer) {
+            setupWebrtc(true);
+            roomRef.update({ offerer: myName });
+            
+            // တစ်ဖက်လူဆီက အဖြေ (Answer) လာရင် စောင့်ဖတ်မယ်
+            roomRef.child('answer').on('value', snapshot => {
+                const data = snapshot.val();
+                if (data && pc.signalingState !== "stable") {
+                    pc.setRemoteDescription(new RTCSessionDescription(data));
+                    document.getElementById("remoteLabel").innerText = "မိသားစုဝင် ဝင်လာပါပြီ";
+                }
+            });
+        } else { 
+            // အခန်းထဲမှာ လူရှိနေရင် ကိုယ်က အခေါ်ခံသူ (Answerer)
+            setupWebrtc(false);
+            roomRef.update({ answerer: myName });
+
+            const offerSnapshot = await roomRef.child('offer').once('value');
+            await pc.setRemoteDescription(new RTCSessionDescription(offerSnapshot.val()));
+            
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            roomRef.update({ answer: { type: answer.type, sdp: answer.sdp } });
+            document.getElementById("remoteLabel").innerText = "မိသားစုဝင်နှင့် ချိတ်ဆက်မိပါပြီ";
+        }
+
+        // ICE Candidate ဖလှယ်ခြင်း
+        roomRef.child('candidates').on('child_added', snapshot => {
+            const data = snapshot.val();
+            if (data && data.sender !== myName) {
+                pc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(e => console.error(e));
+            }
+        });
+
+        document.getElementById("status").innerText = "အခန်း (" + roomId + ") ထဲ ရောက်နေပါသည်။";
+    }
+
+    function setupWebrtc(isOfferer) {
+        pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+
+        localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+        pc.ontrack = event => {
+            document.getElementById('remoteVideo').srcObject = event.streams[0];
+        };
+
+        pc.onicecandidate = event => {
+            if (event.candidate) {
+                db.ref('rooms/' + roomId + '/candidates').push({
+                    sender: myName,
+                    candidate: event.candidate.toJSON()
+                });
+            }
+        };
+
+        if (isOfferer) {
+            pc.onnegotiationneeded = async () => {
+                const offer = await pc.createOffer();
+                await pc.setLocalDescription(offer);
+                db.ref('rooms/' + roomId).update({ offer: { type: offer.type, sdp: offer.sdp } });
+            };
+        }
+    }
+</script>
+</body>
+</html>
